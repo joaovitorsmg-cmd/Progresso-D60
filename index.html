@@ -1472,11 +1472,11 @@ let MODO = 'consulta';
 let AUDITOR_ATUAL = '';
 let vencidosData = {};      // {lj: [{cliente,representante,vencto,atraso,valor,sit}]}
 let semanaAtual  = null;    // '2026-06-12'
-// Dados extras opcionais que a planilha semanal de vencidos às vezes traz, usados pela
-// aba Inadimplência da Filial (quando ausentes na semana, mantém o último valor conhecido).
-let juridicoData        = {}; // {lj: [{cliente,codCliente,titulo,nf,vencto,atraso,valor}]} — mesmo formato de vencidosData, títulos em jurídico
-let resumoFilialData    = {}; // {lj: {progresso,juridico,total,pctTotal}} — índice pronto por filial (aba "Resumo")
-let tendenciaFilialData = {}; // {lj: {status,pct,diferenca}} — comparativo semanal (aba "Regionais")
+// Jurídico: única informação que não existe em nenhum outro lugar do app (não dá pra
+// calcular a partir do D60_HIST), por isso é a única aba extra que ainda guardamos.
+// % do total da empresa e tendência semanal da aba Inadimplência são calculados
+// direto do D60_HIST (sempre disponível) — ver _inadDadosFilial/_inadTendencia.
+let juridicoData = {}; // {lj: [{cliente,codCliente,titulo,nf,vencto,atraso,valor}]} — mesmo formato de vencidosData, títulos em jurídico
 let auditorias   = {};      // {lj: [{auditor, data, d60_ref, pontuou, semana_ref}]}
 let filialSel    = null;
 let dadosTabela  = [];
@@ -1663,7 +1663,7 @@ async function salvarVencidosNuvem() {
   if (!JSONBIN_VEN_ID || !JSONBIN_VEN_KEY) return;
   try {
     const payload = JSON.stringify({ vencidosData, semanaAtual, d60Hist: D60_HIST, log: logImportacoes,
-      juridicoData, resumoFilialData, tendenciaFilialData, ts: new Date().toISOString() });
+      juridicoData, ts: new Date().toISOString() });
     const comprimido = LZString.compressToBase64(payload);
     const r = await fetch('https://api.jsonbin.io/v3/b/' + JSONBIN_VEN_ID, {
       method: 'PUT',
@@ -1715,9 +1715,7 @@ async function carregarVencidosNuvem() {
         semanaAtual  = registro.semanaAtual || semanaAtual;
         mesclarD60Hist(registro.d60Hist);
         mesclarLogImportacoes(registro.log);
-        if (registro.juridicoData)        juridicoData        = registro.juridicoData;
-        if (registro.resumoFilialData)    resumoFilialData    = registro.resumoFilialData;
-        if (registro.tendenciaFilialData) tendenciaFilialData = registro.tendenciaFilialData;
+        if (registro.juridicoData) juridicoData = registro.juridicoData;
         const ts = registro.ts ? new Date(registro.ts).toLocaleDateString('pt-BR') : '—';
         document.getElementById('import-status').innerHTML = '<span class="import-status">☁️ Vencidos da nuvem (' + ts + ')</span>';
         document.getElementById('import-date-info').textContent = 'Semana de referência: ' + formatarData(semanaAtual);
@@ -1854,9 +1852,10 @@ function _processarImportacaoVencidos(file, semanaNova) {
         });
       });
 
-      // ── Abas extras opcionais (Jurídico/Resumo/Regionais) — usadas pela aba
-      // "Inadimplência da Filial". Nem toda planilha semanal as traz; quando uma
-      // aba não existe nesta semana, mantém o último valor conhecido (não zera).
+      // ── Aba extra opcional (Jurídico) — usada pela aba "Inadimplência da Filial".
+      // Nem toda planilha semanal a traz; quando ausente nesta semana, mantém o
+      // último valor conhecido (não zera). % do total da empresa e tendência
+      // semanal não dependem de nenhuma aba extra — vêm do D60_HIST (sempre existe).
       const _shJur = wb.SheetNames.find(n => { const k = _normSh(n); return k === 'juridico' || k === 'jurídico'; });
       if (_shJur) {
         const jRows = XLSX.utils.sheet_to_json(wb.Sheets[_shJur], { defval: '', blankrows: false });
@@ -1876,37 +1875,6 @@ function _processarImportacaoVencidos(file, semanaNova) {
           });
         });
         juridicoData = novoJuridico;
-      }
-
-      const _shRes = wb.SheetNames.find(n => _normSh(n) === 'resumo');
-      if (_shRes) {
-        const rr = XLSX.utils.sheet_to_json(wb.Sheets[_shRes], { header: 1, defval: '', blankrows: false });
-        const novoResumo = {};
-        // A mesma aba cola embaixo da tabela real uma cópia do comparativo semanal
-        // (mesmas colunas de LJ numérico, significado diferente) — paramos no primeiro
-        // LJ não-numérico ("Total Geral"), que fecha a tabela real.
-        for (let i = 1; i < rr.length; i++) {
-          const row = rr[i];
-          if (typeof row[0] !== 'number') break;
-          if (typeof row[5] !== 'number') continue;
-          novoResumo[row[0]] = { progresso: +row[2] || 0, juridico: +row[3] || 0, total: +row[4] || 0, pctTotal: +row[5] || 0 };
-        }
-        if (Object.keys(novoResumo).length) resumoFilialData = novoResumo;
-      }
-
-      const _shReg = wb.SheetNames.find(n => _normSh(n) === 'regionais');
-      if (_shReg) {
-        const rg = XLSX.utils.sheet_to_json(wb.Sheets[_shReg], { header: 1, defval: '', blankrows: false });
-        const statusValidos = ['AUMENTO','QUEDA','ESTÁVEL'];
-        const novaTendencia = {};
-        rg.forEach(row => {
-          const lj = row[0];
-          if (typeof lj !== 'number') return;
-          const status = String(row[4] || '').trim().toUpperCase();
-          if (!statusValidos.includes(status)) return;
-          novaTendencia[lj] = { progAnt: +row[2] || 0, progAtual: +row[3] || 0, status, pct: +row[5] || 0, diferenca: +row[6] || 0 };
-        });
-        if (Object.keys(novaTendencia).length) tendenciaFilialData = novaTendencia;
       }
 
       // soma dos títulos por filial = novo D60 da semana, adicionado ao histórico
@@ -4803,9 +4771,9 @@ async function exportarProxVencimentosPNG() {
 
 // ════════════════════════════════════════════════════════════════════
 // INADIMPLÊNCIA DA FILIAL — usa os vencidos já importados no Painel
-// (vencidosData/juridicoData/resumoFilialData/tendenciaFilialData, vindos
-// da importação semanal normal); só precisa de upload próprio para o
-// faturamento.
+// (vencidosData/D60_HIST/juridicoData, vindos da importação semanal
+// normal); % do total e tendência vêm do D60_HIST. Só precisa de upload
+// próprio para o faturamento.
 // ════════════════════════════════════════════════════════════════════
 function importarFaturamentoInad(input) {
   const file = input.files[0];
@@ -4854,14 +4822,31 @@ function _inadJuridicoFlat() {
   return Object.entries(juridicoData).flatMap(([lj, arr]) => arr.map(t => ({ ...t, lj: +lj })));
 }
 
+// Tendência semanal calculada do D60_HIST — a mesma comparação que o Painel já faz,
+// sem depender de nenhuma aba extra da planilha (sempre disponível).
+function _inadTendencia(lj) {
+  const atual    = getD60Atual(lj);
+  const semAnt   = getSemanaAnterior(semanaAtual);
+  const anterior = (semAnt && D60_HIST[lj]) ? D60_HIST[lj][semAnt] : undefined;
+  if (atual === null || atual === undefined || anterior === undefined || anterior === null) return null;
+  const diferenca = atual - anterior;
+  const pct    = anterior !== 0 ? diferenca/anterior : (diferenca > 0 ? 1 : 0);
+  const status = diferenca > 0.01 ? 'AUMENTO' : (diferenca < -0.01 ? 'QUEDA' : 'ESTÁVEL');
+  return { progAnt: anterior, progAtual: atual, status, pct, diferenca };
+}
+
 function _inadDadosFilial(lj) {
-  const r = resumoFilialData[lj];
-  const titulosLj  = vencidosData[lj] || [];
-  const juridicoLj = juridicoData[lj] || [];
-  const progresso  = r ? r.progresso : titulosLj.reduce((s,t) => s + (t.valor||0), 0);
-  const juridico   = r ? r.juridico  : juridicoLj.reduce((s,t) => s + (t.valor||0), 0);
-  const total      = r ? r.total     : progresso + juridico;
-  return { lj, progresso, juridico, total, pctTotal: r ? r.pctTotal : null, tendencia: tendenciaFilialData[lj] || null };
+  const progresso = getD60Atual(lj) || 0;
+  const juridico  = (juridicoData[lj] || []).reduce((s,t) => s + (t.valor||0), 0);
+  const total     = progresso + juridico;
+  return { lj, progresso, juridico, total, tendencia: _inadTendencia(lj) };
+}
+
+// % do total da empresa é sempre relativo à mesma base de filiais (com venda direta),
+// usando o mesmo total (progresso+jurídico) de cada uma.
+function _inadTotalEmpresa() {
+  return BASE_REGIONAIS.filter(b => !FILIAIS_SEM_VENDA.has(b.lj))
+    .reduce((s,b) => s + _inadDadosFilial(b.lj).total, 0);
 }
 
 function _inadEscopoLjs() {
@@ -4918,7 +4903,8 @@ function _inadRenderIndice(ljs) {
   const progresso = dados.reduce((s,d) => s + d.progresso, 0);
   const juridico  = dados.reduce((s,d) => s + d.juridico, 0);
   const total     = progresso + juridico;
-  const pctTotalEmpresa = dados.every(d => d.pctTotal !== null) ? dados.reduce((s,d) => s + d.pctTotal, 0) : null;
+  const totalEmpresa   = _inadTotalEmpresa();
+  const pctTotalEmpresa = totalEmpresa > 0 ? (total / totalEmpresa * 100) : null;
 
   const fatTotal = ljs.reduce((s,lj) => s + (inadFaturamento[lj] || 0), 0);
   const temFat   = ljs.some(lj => inadFaturamento[lj] > 0);
@@ -4940,7 +4926,7 @@ function _inadRenderIndice(ljs) {
     '<div class="inad-kpi-card"><div class="label">Vencido (Progresso)</div><div class="val">' + formatMoeda(progresso) + '</div></div>' +
     '<div class="inad-kpi-card"><div class="label">Jurídico</div><div class="val">' + formatMoeda(juridico) + '</div><div class="sub">' + (total > 0 ? (juridico/total*100).toFixed(1) + '% do total' : '') + '</div></div>' +
     '<div class="inad-kpi-card"><div class="label">Total Geral</div><div class="val">' + formatMoeda(total) + '</div></div>' +
-    '<div class="inad-kpi-card"><div class="label">% do Total da Empresa</div><div class="val">' + (pctTotalEmpresa !== null ? (pctTotalEmpresa*100).toFixed(2) + '%' : '—') + '</div></div>' +
+    '<div class="inad-kpi-card"><div class="label">% do Total da Empresa</div><div class="val">' + (pctTotalEmpresa !== null ? pctTotalEmpresa.toFixed(2) + '%' : '—') + '</div></div>' +
     '<div class="inad-kpi-card"><div class="label">Tendência (semana)</div><div class="val" style="font-size:13px">' + tendHtml + '</div></div>' +
     '<div class="inad-kpi-card"><div class="label">% Endividamento</div><div class="val">' + (pctEndiv !== null ? pctEndiv.toFixed(2) + '%' : '—') + '</div>' + (!temFat ? '<div class="sub">Envie o faturamento</div>' : '') + '</div>' +
     '</div>';
@@ -5009,7 +4995,7 @@ function _inadRenderPlano(ljs) {
   }
 
   // 4) Filiais em tendência de aumento
-  const emAumento = ljs.map(lj => ({ lj, b: BASE_REGIONAIS.find(x => x.lj === lj), t: tendenciaFilialData[lj] }))
+  const emAumento = ljs.map(lj => ({ lj, b: BASE_REGIONAIS.find(x => x.lj === lj), t: _inadTendencia(lj) }))
     .filter(x => x.t && x.t.status === 'AUMENTO')
     .sort((a,b) => b.t.pct - a.t.pct);
   if (emAumento.length) {
